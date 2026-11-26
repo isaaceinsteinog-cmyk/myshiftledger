@@ -1,0 +1,6 @@
+{
+  "name": "ShiftLedger",
+  "description": "Attendance and daily salary tracker with shift management, missing-date reminders, and CSV reporting.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
