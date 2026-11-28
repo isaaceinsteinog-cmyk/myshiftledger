@@ -63,7 +63,9 @@ const TOKEN_SECRET =
     ? process.env.SESSION_SECRET
     : crypto.randomBytes(32).toString('hex');
 
-const TOKEN_TTL_MS = 1000 * 60 * 60 * 24 * 7; // 7 days
+const TOKEN_TTL_MS = 1000 * 60 * 60 * 24 * 30; // 30 days
+const USER_SESSION_COOKIE = 'sl_user_session';
+const USER_SESSION_MAX_AGE_SEC = 60 * 60 * 24 * 30; // 30 days
 
 function hashPassword(plain: string): string {
   const salt = crypto.randomBytes(16).toString('hex');
@@ -243,13 +245,84 @@ function extractBearerToken(req: Request): string | null {
   return header.slice(7).trim();
 }
 
+function parseCookies(cookieHeader: string | undefined): Record<string, string> {
+  const result: Record<string, string> = {};
+  if (!cookieHeader || typeof cookieHeader !== 'string') return result;
+  for (const part of cookieHeader.split(';')) {
+    const eqIndex = part.indexOf('=');
+    if (eqIndex <= 0) continue;
+    const key = part.slice(0, eqIndex).trim();
+    const rawValue = part.slice(eqIndex + 1).trim();
+    if (!key) continue;
+    try {
+      result[key] = decodeURIComponent(rawValue);
+    } catch {
+      result[key] = rawValue;
+    }
+  }
+  return result;
+}
+
+function setUserSessionCookie(res: Response, token: string): void {
+  res.append(
+    'Set-Cookie',
+    `${USER_SESSION_COOKIE}=${encodeURIComponent(token)}; HttpOnly; Secure; SameSite=None; Partitioned; Path=/; Max-Age=${USER_SESSION_MAX_AGE_SEC}`
+  );
+}
+
+function clearUserSessionCookie(res: Response): void {
+  res.append(
+    'Set-Cookie',
+    `${USER_SESSION_COOKIE}=; HttpOnly; Secure; SameSite=None; Partitioned; Path=/; Max-Age=0`
+  );
+}
+
+function isSameOriginOrCustomHeader(req: Request): boolean {
+  const requestedWith = req.headers['x-requested-with'];
+  if (typeof requestedWith === 'string' && requestedWith === 'ShiftLedger') {
+    return true;
+  }
+  const originHeader = req.headers.origin;
+  if (typeof originHeader !== 'string' || !originHeader) {
+    return false;
+  }
+  try {
+    const originHost = new URL(originHeader).host.toLowerCase();
+    const forwardedHost =
+      typeof req.headers['x-forwarded-host'] === 'string'
+        ? req.headers['x-forwarded-host'].split(',')[0].trim().toLowerCase()
+        : '';
+    const hostHeader =
+      typeof req.headers.host === 'string' ? req.headers.host.trim().toLowerCase() : '';
+    return Boolean(
+      originHost && (originHost === forwardedHost || originHost === hostHeader)
+    );
+  } catch {
+    return false;
+  }
+}
+
 async function startServer() {
   const state = loadStore();
   const app = express();
+  app.set('trust proxy', 1);
   app.use(express.json({ limit: '1mb' }));
 
   const httpServer = http.createServer(app);
-  const wss = new WebSocketServer({ server: httpServer, path: '/ws' });
+  const wss = new WebSocketServer({ noServer: true });
+
+  httpServer.on('upgrade', (request, socket, head) => {
+    try {
+      const reqUrl = new URL(request.url || '/', 'http://localhost');
+      if (reqUrl.pathname === '/ws') {
+        wss.handleUpgrade(request, socket, head, (ws) => {
+          wss.emit('connection', ws, request);
+        });
+      }
+    } catch {
+      socket.destroy();
+    }
+  });
 
   const adminSockets = new Set<WebSocket>();
   const userSockets = new Map<string, Set<WebSocket>>();
@@ -378,13 +451,30 @@ async function startServer() {
 
   // Auth middleware helpers
   function requireUser(
-    req: Request & { authUser?: StoredUserAccount },
+    req: Request & { authUser?: StoredUserAccount; authToken?: string },
     res: Response,
     next: NextFunction
   ) {
-    const token = extractBearerToken(req);
+    const bearerToken = extractBearerToken(req);
+    const cookies = parseCookies(req.headers.cookie);
+    const cookieToken = cookies[USER_SESSION_COOKIE] || null;
+    const authSource = bearerToken ? 'bearer' : cookieToken ? 'cookie' : null;
+    const token = bearerToken || cookieToken;
+
+    if (
+      authSource === 'cookie' &&
+      ['POST', 'PUT', 'PATCH', 'DELETE'].includes(req.method.toUpperCase()) &&
+      !isSameOriginOrCustomHeader(req)
+    ) {
+      res.status(403).json({ error: 'Cross-site request blocked.' });
+      return;
+    }
+
     const payload = token ? verifyToken(token) : null;
     if (!payload || payload.role !== 'user' || !payload.email) {
+      if (authSource === 'cookie') {
+        clearUserSessionCookie(res);
+      }
       res.status(401).json({ error: 'Authentication required.' });
       return;
     }
@@ -392,10 +482,14 @@ async function startServer() {
     const user = state.users[email];
     const currentEpoch = state.userEpochs[email] ?? 1;
     if (!user || payload.epoch !== currentEpoch) {
+      if (authSource === 'cookie') {
+        clearUserSessionCookie(res);
+      }
       res.status(401).json({ error: 'Session expired or account removed.' });
       return;
     }
     req.authUser = user;
+    req.authToken = token || undefined;
     next();
   }
 
@@ -507,6 +601,8 @@ async function startServer() {
     broadcastAdminSync();
 
     const token = signToken({ role: 'user', email, epoch: 1 });
+    setUserSessionCookie(res, token);
+    res.setHeader('Cache-Control', 'no-store');
     res.status(201).json({
       token,
       user: toPublicUser(newUser),
@@ -540,6 +636,8 @@ async function startServer() {
 
     const epoch = state.userEpochs[email] ?? 1;
     const token = signToken({ role: 'user', email, epoch });
+    setUserSessionCookie(res, token);
+    res.setHeader('Cache-Control', 'no-store');
     res.json({
       token,
       user: toPublicUser(existing),
@@ -547,12 +645,32 @@ async function startServer() {
     });
   });
 
+  app.post('/api/auth/logout', (req, res) => {
+    const cookies = parseCookies(req.headers.cookie);
+    if (cookies[USER_SESSION_COOKIE] && !isSameOriginOrCustomHeader(req)) {
+      res.status(403).json({ error: 'Cross-site request blocked.' });
+      return;
+    }
+    clearUserSessionCookie(res);
+    res.setHeader('Cache-Control', 'no-store');
+    res.json({ loggedOut: true });
+  });
+
   app.get(
     '/api/me',
     requireUser,
     (req: Request & { authUser?: StoredUserAccount }, res: Response) => {
       const user = req.authUser!;
+      const epoch = state.userEpochs[user.email] ?? 1;
+      const refreshedToken = signToken({
+        role: 'user',
+        email: user.email,
+        epoch,
+      });
+      setUserSessionCookie(res, refreshedToken);
+      res.setHeader('Cache-Control', 'no-store');
       res.json({
+        token: refreshedToken,
         user: toPublicUser(user),
         entries: getSortedEntries(state.entries[user.email]),
       });
@@ -689,6 +807,7 @@ async function startServer() {
         email: current.email,
         epoch: nextEpoch,
       });
+      setUserSessionCookie(res, token);
       res.json({ token, updated: true });
     }
   );
@@ -1063,7 +1182,11 @@ async function startServer() {
   if (process.env.NODE_ENV !== 'production') {
     const { createServer: createViteServer } = await import('vite');
     const vite = await createViteServer({
-      server: { middlewareMode: true },
+      server: {
+        middlewareMode: true,
+        ws: { server: httpServer },
+        ...(process.env.DISABLE_HMR === 'true' ? { hmr: false } : {}),
+      },
       appType: 'spa',
     });
     app.use(vite.middlewares);

@@ -20,12 +20,16 @@ async function apiRequest<T>(
   if (options.body && !headers.has('Content-Type')) {
     headers.set('Content-Type', 'application/json');
   }
+  if (!headers.has('X-Requested-With')) {
+    headers.set('X-Requested-With', 'ShiftLedger');
+  }
   if (token) {
     headers.set('Authorization', `Bearer ${token}`);
   }
 
   const response = await fetch(url, {
     ...options,
+    credentials: 'same-origin',
     headers,
   });
 
@@ -72,6 +76,19 @@ export function apiSignup(payload: SignupPayload): Promise<AuthResponse> {
   return apiRequest<AuthResponse>('/api/auth/signup', {
     method: 'POST',
     body: JSON.stringify(payload),
+  });
+}
+
+export function apiRestoreSession(): Promise<AuthResponse> {
+  return apiRequest<AuthResponse>('/api/me', {
+    method: 'GET',
+    cache: 'no-store',
+  });
+}
+
+export function apiLogout(): Promise<{ loggedOut: boolean }> {
+  return apiRequest<{ loggedOut: boolean }>('/api/auth/logout', {
+    method: 'POST',
   });
 }
 

@@ -23,7 +23,9 @@ import {
 import {
   apiBulkMarkEntries,
   apiDeleteEntry,
+  apiLogout,
   apiResetAllEntries,
+  apiRestoreSession,
   apiUpdateProfile,
   apiUpdateUserPassword,
   apiUpsertEntry,
@@ -53,6 +55,9 @@ export default function App() {
   const [authToken, setAuthToken] = useState<string | null>(null);
   const [currentUser, setCurrentUser] = useState<UserAccount | null>(null);
   const [entries, setEntries] = useState<AttendanceEntry[]>([]);
+  const [isRestoringSession, setIsRestoringSession] = useState<boolean>(
+    () => !isAddminPath()
+  );
 
   // Dashboard filters
   const [scope, setScope] = useState<FilterScope>('month');
@@ -78,10 +83,55 @@ export default function App() {
   const authTokenRef = useRef<string | null>(null);
   authTokenRef.current = authToken;
 
-  // Migrate any legacy browser-only data to the backend server once
+  const hydrateSession = useCallback(
+    (auth: { token: string; user: UserAccount; entries: AttendanceEntry[] }) => {
+      setAuthToken(auth.token);
+      setCurrentUser(auth.user);
+      setEntries(auth.entries);
+
+      const today = getTodayISO();
+      setFormDate(today);
+      setJumpDate(today);
+      setSelectedMonth(getCurrentMonthISO());
+
+      const existingToday = auth.entries.find((item) => item.date === today);
+      if (existingToday) {
+        setFormStatus(existingToday.status);
+        setFormShift(existingToday.shift || 'Both');
+        setFormNote(existingToday.note);
+      } else {
+        setFormStatus('Full Day');
+        setFormShift('Both');
+        setFormNote('');
+      }
+    },
+    []
+  );
+
+  // Migrate any legacy localStorage data once and restore any active user session cookie
   useEffect(() => {
-    void migrateLegacyLocalStorage();
-  }, []);
+    let active = true;
+    (async () => {
+      await migrateLegacyLocalStorage();
+      if (isAddminPath()) {
+        if (active) setIsRestoringSession(false);
+        return;
+      }
+      try {
+        const auth = await apiRestoreSession();
+        if (!active) return;
+        hydrateSession(auth);
+      } catch {
+        // No active session cookie — show AuthScreen
+      } finally {
+        if (active) setIsRestoringSession(false);
+      }
+    })();
+
+    return () => {
+      active = false;
+    };
+  }, [hydrateSession]);
 
   // Sync theme to <html> element and localStorage
   useEffect(() => {
@@ -154,11 +204,13 @@ export default function App() {
             setEntries([]);
             setIsSettingsOpen(false);
             setIsResetModalOpen(false);
+            void apiLogout().catch(() => {});
             addToast('Your account was removed by an administrator.', 'warning');
           } else if (msg.type === 'user:unauthorized') {
             setAuthToken(null);
             setCurrentUser(null);
             setEntries([]);
+            void apiLogout().catch(() => {});
           }
         } catch {
           // ignore malformed messages
@@ -196,35 +248,21 @@ export default function App() {
     user: UserAccount;
     entries: AttendanceEntry[];
   }) => {
-    setAuthToken(auth.token);
-    setCurrentUser(auth.user);
-    setEntries(auth.entries);
-
-    const today = getTodayISO();
-    setFormDate(today);
-    setJumpDate(today);
-    setSelectedMonth(getCurrentMonthISO());
-
-    const existingToday = auth.entries.find((item) => item.date === today);
-    if (existingToday) {
-      setFormStatus(existingToday.status);
-      setFormShift(existingToday.shift || 'Both');
-      setFormNote(existingToday.note);
-    } else {
-      setFormStatus('Full Day');
-      setFormShift('Both');
-      setFormNote('');
-    }
-
+    hydrateSession(auth);
     addToast(`Welcome, ${auth.user.fullName}!`, 'success');
   };
 
-  const handleLogout = () => {
+  const handleLogout = async () => {
     setAuthToken(null);
     setCurrentUser(null);
     setEntries([]);
     setIsSettingsOpen(false);
     setIsResetModalOpen(false);
+    try {
+      await apiLogout();
+    } catch {
+      // Client state is cleared regardless of network status
+    }
     addToast('Logged out cleanly. Your saved data remains intact.', 'info');
   };
 
@@ -482,7 +520,21 @@ export default function App() {
 
   const navigateToPath = (path: string) => {
     window.history.pushState({}, '', path);
-    setIsAdminRoute(isAddminPath());
+    const nextIsAdmin = isAddminPath();
+    setIsAdminRoute(nextIsAdmin);
+    if (!nextIsAdmin && (!currentUser || !authToken)) {
+      setIsRestoringSession(true);
+      void apiRestoreSession()
+        .then((auth) => {
+          hydrateSession(auth);
+        })
+        .catch(() => {
+          // No active session cookie
+        })
+        .finally(() => {
+          setIsRestoringSession(false);
+        });
+    }
   };
 
   if (isAdminRoute) {
@@ -497,6 +549,23 @@ export default function App() {
         <OfflineIndicator />
         <ToastContainer toasts={toasts} onDismiss={dismissToast} />
       </>
+    );
+  }
+
+  if (isRestoringSession && (!currentUser || !authToken)) {
+    return (
+      <div className="min-h-screen bg-slate-50 dark:bg-black text-slate-900 dark:text-white flex items-center justify-center px-4">
+        <div className="flex flex-col items-center gap-3 text-center">
+          <div className="w-10 h-10 rounded-xl border border-slate-200 dark:border-zinc-800 bg-white dark:bg-zinc-950 flex items-center justify-center shadow-sm">
+            <div className="w-5 h-5 rounded-full border-2 border-slate-300 dark:border-zinc-700 border-t-slate-900 dark:border-t-white animate-spin" />
+          </div>
+          <p className="text-sm font-medium text-slate-600 dark:text-zinc-400">
+            Loading your ShiftLedger dashboard...
+          </p>
+        </div>
+        <OfflineIndicator />
+        <ToastContainer toasts={toasts} onDismiss={dismissToast} />
+      </div>
     );
   }
 
